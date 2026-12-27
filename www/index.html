@@ -59,7 +59,7 @@ body.over main{outline:2px dashed var(--ink);outline-offset:-16px}
 </aside>
 <script>
 const $ = id => document.getElementById(id);
-const RATIOS = {original:['Original',0],'1x1':['1:1',1],'4x5':['4:5',4/5],'9x16':['9:16',9/16],'16x9':['16:9',16/9]};
+const RATIOS = {original:['Original',0],'1x1':['1:1',1],'4x5':['4:5',4/5],'9x16':['9:16',9/16],'16x9':['16:9',16/9], polaroid:['Polaroid',88/107]};
 const KEY = 'mat-settings';
 let s = {ratio:'original', color:'#FFFFFF', size:5};
 try {
@@ -78,11 +78,13 @@ const status = t => $('status').textContent = t;
 function layout() {
   const {w, h} = media;
   const pad = Math.round(Math.min(w, h) * s.size / 100);
-  let W = w + pad * 2, H = h + pad * 2;
+  const polaroid = s.ratio === 'polaroid';
+  const bottom = polaroid ? Math.max(pad * 4, Math.round(Math.min(w, h) * 0.2)) : pad;   // thick caption edge
+  let W = w + pad * 2, H = h + pad + bottom;
   const r = RATIOS[s.ratio][1];
   if (r) W / H > r ? H = Math.round(W / r) : W = Math.round(H * r);
   if (media.video) { W += W % 2; H += H % 2; }   // codecs need even sizes
-  return {W, H, pad, x:Math.floor((W - w) / 2), y:Math.floor((H - h) / 2)};
+  return {W, H, pad, x:Math.floor((W - w) / 2), y:polaroid ? pad : Math.floor((H - h) / 2)};
 }
 
 function paint(canvas, el, scale) {
@@ -225,6 +227,31 @@ function patchExif(src, W, H) {
   } catch { return null; }
 }
 
+/* ---------- Android app (Capacitor) ---------- */
+const native = window.Capacitor?.isNativePlatform?.() ? window.Capacitor.Plugins : null;
+
+const base64 = blob => new Promise((ok, fail) => {
+  const f = new FileReader();
+  f.onload = () => ok(f.result.slice(f.result.indexOf(',') + 1));
+  f.onerror = () => fail(f.error);
+  f.readAsDataURL(blob);
+});
+
+// Write in pieces so large videos do not run out of memory.
+async function writeNative(file, directory) {
+  const path = `${Date.now()}-${file.name}`, step = 3 * 256 * 1024;
+  for (let i = 0; i < file.size; i += step) {
+    const data = await base64(file.slice(i, i + step));
+    await native.Filesystem[i ? 'appendFile' : 'writeFile']({path, data, directory});
+  }
+  return {path, uri:(await native.Filesystem.getUri({path, directory})).uri};
+}
+
+async function shareNative(file) {
+  const {uri} = await writeNative(file, 'CACHE');
+  await native.Share.share({files:[uri]});
+}
+
 /* ---------- Export ---------- */
 const toBlob = (canvas, type, q) => new Promise((ok, fail) =>
   canvas.toBlob(b => b ? ok(b) : fail(new Error('Image is too large for this browser. Try a desktop.')), type, q));
@@ -305,6 +332,16 @@ $('download').onclick = async () => {
   if (busy) return;
   try {
     const {file, note} = await getFile();
+    if (native) {
+      status('Saving…');
+      try {
+        const {path} = await writeNative(file, 'DOCUMENTS');
+        status(`Saved to the Documents folder as ${path}`);
+      } catch {
+        await shareNative(file);   // older Android blocks direct saving
+      }
+      return;
+    }
     const a = document.createElement('a');
     a.href = URL.createObjectURL(file); a.download = file.name;
     document.body.append(a); a.click(); a.remove();
@@ -317,6 +354,7 @@ $('share').onclick = async () => {
   if (busy) return;
   try {
     const {file} = await getFile();
+    if (native) return await shareNative(file);
     if (!navigator.canShare({files:[file]})) return status('This file cannot be shared here. Use Download.');
     await navigator.share({files:[file]});
     status('Shared.');
@@ -327,7 +365,7 @@ $('share').onclick = async () => {
 };
 
 try {
-  $('share').hidden = !(navigator.share && navigator.canShare({files:[new File([''], 'a.jpg', {type:'image/jpeg'})]}));
+  $('share').hidden = !native && !(navigator.share && navigator.canShare({files:[new File([''], 'a.jpg', {type:'image/jpeg'})]}));
 } catch {}
 sync();
 </script>

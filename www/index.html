@@ -107,7 +107,7 @@ function draw() {
   if (mode !== 'border') return paintMulti(view, true);
   if (!media) return;
   const L = layout();
-  paint(view, media.el, Math.min(1, 1600 / Math.max(L.W, L.H)));
+  paint(view, media.el, Math.min(1, 2400 / Math.max(L.W, L.H)));
 }
 
 function sync() {
@@ -140,7 +140,10 @@ function update(change) {
   sync(); draw();
   if (!loaded()) return;
   if (mode === 'border') { const L = layout(); status(`Export size: ${L.W} × ${L.H} px`); }
-  else status(mode === 'pano' ? `${slides} slides, each 1080 × ${multiSize().H} px` : `Export size: 1080 × ${multiSize().H} px`);
+  else {
+    const k = exportScale(), size = `${Math.floor(1080 * k)} × ${Math.round(multiSize().H * k)} px`;
+    status(mode === 'pano' ? `${slides} slides, each ${size}` : `Export size: ${size}`);
+  }
 }
 
 for (const [k, [name]] of Object.entries(RATIOS)) {
@@ -190,8 +193,20 @@ function multiSize() {
   return {W:1080 * (mode === 'pano' ? slides : 1), H:Math.round(1080 / IG[ig][1])};
 }
 
+// Scale up from the 1080 design size so photos keep their own pixels (capped to what phones can handle).
+function exportScale() {
+  const {W, H} = multiSize(), gap = Math.round(1080 * s.size / 200);
+  const boxes = mode === 'pano' ? [[W, H - gap * 2]] : TEMPLATES[template].map(([, , w, h]) => [w * (W - gap) - gap, h * (H - gap) - gap]);
+  let k = 1;
+  boxes.forEach(([w, h], i) => {
+    const el = shots[i]?.el;
+    if (el) k = Math.max(k, 1 / (fit === 'fill' ? Math.max : Math.min)(w / el.naturalWidth, h / el.naturalHeight));
+  });
+  return Math.min(k, 16000 / Math.max(W, H), Math.sqrt(50e6 / (W * H)));
+}
+
 function paintMulti(canvas, preview) {
-  const {W, H} = multiSize(), k = preview ? Math.min(1, 1600 / Math.max(W, H)) : 1;
+  const {W, H} = multiSize(), k = preview ? Math.min(1, 2400 / Math.max(W, H)) : exportScale();
   canvas.width = Math.round(W * k); canvas.height = Math.round(H * k);
   const c = canvas.getContext('2d');
   c.scale(k, k); c.imageSmoothingQuality = 'high';
@@ -439,11 +454,12 @@ async function exportMulti() {
   const full = document.createElement('canvas');
   paintMulti(full, false);
   const n = mode === 'pano' ? slides : 1, files = [], stamp = Date.now();
+  const width = Math.floor(full.width / n);
   for (let i = 0; i < n; i++) {
     const c = document.createElement('canvas');
-    c.width = 1080; c.height = full.height;
-    c.getContext('2d').drawImage(full, -i * 1080, 0);
-    const blob = await toBlob(c, 'image/jpeg', 0.95);
+    c.width = width; c.height = full.height;
+    c.getContext('2d').drawImage(full, -i * width, 0);
+    const blob = await toBlob(c, 'image/jpeg', 1);
     files.push(new File([blob], `${mode}-${stamp}-${i + 1}.jpg`, {type:'image/jpeg'}));
   }
   return {files, note:n > 1 ? `${n} slides saved. Add them to your post in number order.` : 'Collage saved.'};

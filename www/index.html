@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Frames: border, collage, pano scroll</title>
+<link rel="apple-touch-icon" href="../assets/logo.png">
+<link rel="icon" type="image/png" href="../assets/logo.png">
+<meta name="apple-mobile-web-app-title" content="Frames">
+<style>
+:root{--bg:#d9d9d6;--panel:#f7f7f5;--ink:#1c1c1a;--mute:#6b6b66;--line:#d0d0cb}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif;display:grid;grid-template-columns:1fr 320px;grid-template-rows:minmax(0,1fr);height:100vh;height:100dvh}
+main{display:flex;align-items:center;justify-content:center;padding:40px;min-height:0;min-width:0}
+canvas{max-width:100%;max-height:100%;box-shadow:0 8px 30px #0002}
+aside{background:var(--panel);padding:28px 24px;overflow:auto}
+h1{font:400 26px Georgia,serif;margin:0 0 24px}
+fieldset{border:0;padding:0;margin:0 0 24px}
+legend,label.t{display:block;color:var(--mute);margin-bottom:8px;padding:0}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+button,.btn,input[type=text]{font:inherit;color:inherit;background:transparent;border:1px solid var(--line);border-radius:6px;padding:7px 12px}
+button,.btn{cursor:pointer}
+button[aria-pressed=true],.main{background:var(--ink);color:#fff;border-color:var(--ink)}
+button:disabled{opacity:.35;cursor:default}
+:focus-visible{outline:2px solid #3567d6;outline-offset:2px}
+.sw{width:36px;height:36px;padding:0;border-radius:50%}
+.sw[aria-pressed=true]{outline:2px solid var(--ink);outline-offset:2px}
+input[type=color]{width:36px;height:36px;border:0;padding:0;background:none}
+#hex{width:100px}
+input[type=range]{width:100%;accent-color:var(--ink)}
+#drop{text-align:center;border:1px dashed var(--mute);border-radius:8px;padding:56px 32px}
+#drop .btn{display:inline-block;margin-top:8px}
+body.over main{outline:2px dashed var(--ink);outline-offset:-16px}
+#status{color:var(--mute);min-height:3em}
+@media(max-width:760px){
+ body{display:block;height:auto}
+ main{height:55vh;padding:20px;position:sticky;top:0;background:var(--bg);z-index:1}
+}
+</style>
+</head>
+<body>
+<main>
+ <div id="drop">
+  <p>Drop a photo or video here<br><small>JPG, PNG, WebP, MP4, MOV or WebM</small></p>
+  <label class="btn" for="file">Choose file</label>
+ </div>
+ <canvas id="view" hidden aria-label="Framed preview"></canvas>
+</main>
+<aside>
+ <div class="row" id="modes" style="margin-bottom:24px">
+  <button type="button" data-mode="border">Border</button><button type="button" data-mode="collage">Collage</button><button type="button" data-mode="pano">Pano scroll</button>
+ </div>
+ <input id="file" type="file" accept="image/jpeg,image/png,image/webp,video/mp4,video/quicktime,video/webm,.mov" hidden>
+ <fieldset><button id="pick" type="button">Open a file</button></fieldset>
+ <fieldset><legend>Aspect ratio</legend><div class="row" id="ratios"></div></fieldset>
+ <fieldset id="layoutBox" hidden><legend>Template (tap a box in the preview to change its photo)</legend><div class="row" id="templates"></div></fieldset>
+ <fieldset id="slidesBox" hidden><label class="t" for="slides">Slides: <span id="slidesOut"></span></label><input type="range" id="slides" min="2" max="10" step="1"></fieldset>
+ <fieldset id="fitBox" hidden><legend>Photo fit</legend><div class="row"><button type="button" data-fit="fill">Fill (crops)</button><button type="button" data-fit="whole">Whole photo</button></div></fieldset>
+ <fieldset><legend>Background color</legend>
+  <div class="row" id="swatches"></div>
+  <div class="row" style="margin-top:10px"><input type="color" id="color" aria-label="Custom color"><input type="text" id="hex" maxlength="7" aria-label="Hex color"></div>
+ </fieldset>
+ <fieldset><label class="t" for="size"><span id="sizeName"></span>: <span id="sizeOut"></span></label><input type="range" id="size" min="0" max="30" step="0.5"></fieldset>
+ <div class="row"><button id="download" class="main" disabled>Download</button><button id="share" disabled hidden>Share</button></div>
+ <p id="status" role="status">Your files stay on this device.</p>
+</aside>
+<script>
+const $ = id => document.getElementById(id);
+const RATIOS = {original:['Original',0],'1x1':['1:1',1],'4x5':['4:5',4/5],'9x16':['9:16',9/16],'16x9':['16:9',16/9], polaroid:['Polaroid',88/107]};
+const KEY = 'mat-settings';
+let s = {ratio:'original', color:'#FFFFFF', size:5};
+try {
+  const v = JSON.parse(localStorage.getItem(KEY)) || {};
+  if (RATIOS[v.ratio]) s.ratio = v.ratio;
+  if (/^#[0-9A-F]{6}$/i.test(v.color)) s.color = v.color;
+  if (v.size >= 0 && v.size <= 30) s.size = +v.size;
+} catch {}
+
+let media = null;   // {el, w, h, video, file, url, exif}
+let ready = null;   // cached export
+let busy = false, version = 0, loadId = 0;
+const view = $('view');
+const status = t => $('status').textContent = t;
+
+function layout() {
+  const {w, h} = media;
+  const pad = Math.round(Math.min(w, h) * s.size / 100);
+  const polaroid = s.ratio === 'polaroid';
+  const bottom = polaroid ? Math.max(pad * 4, Math.round(Math.min(w, h) * 0.2)) : pad;   // thick caption edge
+  let W = w + pad * 2, H = h + pad + bottom;
+  const r = RATIOS[s.ratio][1];
+  if (r) W / H > r ? H = Math.round(W / r) : W = Math.round(H * r);
+  if (media.video) { W += W % 2; H += H % 2; }   // codecs need even sizes
+  return {W, H, pad, x:Math.floor((W - w) / 2), y:polaroid ? pad : Math.floor((H - h) / 2)};
+}
+
+function paint(canvas, el, scale) {
+  const L = layout();
+  const W = Math.round(L.W * scale), H = Math.round(L.H * scale);
+  if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
+  const c = canvas.getContext('2d');
+  c.imageSmoothingQuality = 'high';
+  c.fillStyle = s.color;
+  c.fillRect(0, 0, W, H);
+  c.drawImage(el, L.x * scale, L.y * scale, media.w * scale, media.h * scale);
+}
+
+function draw() {
+  if (mode !== 'border') return paintMulti(view, true);
+  if (!media) return;
+  const L = layout();
+  paint(view, media.el, Math.min(1, 2400 / Math.max(L.W, L.H)));
+}
+
+function sync() {
+  document.querySelectorAll('[data-ratio]').forEach(b => b.setAttribute('aria-pressed', b.dataset.ratio === s.ratio));
+  document.querySelectorAll('.sw').forEach(b => b.setAttribute('aria-pressed', b.dataset.color === s.color.toUpperCase()));
+  $('color').value = s.color.toLowerCase();
+  if (document.activeElement !== $('hex')) $('hex').value = s.color.toUpperCase();
+  $('size').value = s.size;
+  const border = mode === 'border';
+  const press = (q, on) => document.querySelectorAll(q).forEach(b => b.setAttribute('aria-pressed', on(b.dataset)));
+  press('[data-mode]', d => d.mode === mode);
+  press('[data-fit]', d => d.fit === fit);
+  press('[data-ig]', d => d.ig === ig);
+  press('[data-template]', d => d.template === template);
+  document.querySelectorAll('[data-ratio]').forEach(b => b.hidden = !border);
+  document.querySelectorAll('[data-ig]').forEach(b => b.hidden = border);
+  $('layoutBox').hidden = mode !== 'collage';
+  $('slidesBox').hidden = mode !== 'pano';
+  $('fitBox').hidden = border;
+  $('slides').value = $('slidesOut').textContent = slides;
+  $('sizeName').textContent = {border:'Border width', collage:'Gap', pano:'Top and bottom margin'}[mode];
+  const px = border && media ? `, ${layout().pad} px` : '';
+  $('sizeOut').textContent = s.size + '%' + px;
+}
+
+function update(change) {
+  Object.assign(s, change);
+  try { localStorage.setItem(KEY, JSON.stringify(s)); } catch {}
+  ready = null; version++;
+  sync(); draw();
+  if (!loaded()) return;
+  if (mode === 'border') { const L = layout(); status(`Export size: ${L.W} × ${L.H} px`); }
+  else {
+    const k = exportScale(), size = `${Math.floor(1080 * k)} × ${Math.round(multiSize().H * k)} px`;
+    status(mode === 'pano' ? `${slides} slides, each ${size}` : `Export size: ${size}`);
+  }
+}
+
+for (const [k, [name]] of Object.entries(RATIOS)) {
+  const b = document.createElement('button');
+  b.textContent = name; b.dataset.ratio = k;
+  b.onclick = () => update({ratio:k});
+  $('ratios').append(b);
+}
+for (const [c, name] of [['#FFFFFF','White'],['#F5F3EE','Off-white'],['#000000','Black']]) {
+  const b = document.createElement('button');
+  b.className = 'sw'; b.dataset.color = c; b.style.background = c;
+  b.title = name; b.setAttribute('aria-label', name);
+  b.onclick = () => update({color:c});
+  $('swatches').append(b);
+}
+$('color').oninput = e => update({color:e.target.value.toUpperCase()});
+$('hex').oninput = e => {
+  const v = '#' + e.target.value.replace('#', '');
+  if (/^#[0-9a-f]{6}$/i.test(v)) update({color:v.toUpperCase()});
+};
+$('size').oninput = e => update({size:+e.target.value});
+
+/* ---------- Collage and pano scroll ---------- */
+const IG = {'3x4':['3:4',3/4],'4x5':['4:5',4/5],'1x1':['1:1',1],'191':['1.91:1',1.91]};
+// each box is [x, y, width, height] as a share of the canvas
+const T = 1/3;
+const TEMPLATES = {
+  'Side by side':[[0,0,.5,1],[.5,0,.5,1]],
+  'Stacked':[[0,0,1,.5],[0,.5,1,.5]],
+  '1 + 2':[[0,0,1,.6],[0,.6,.5,.4],[.5,.6,.5,.4]],
+  '3 strips':[[0,0,1,T],[0,T,1,T],[0,2*T,1,T]],
+  'Grid of 4':[[0,0,.5,.5],[.5,0,.5,.5],[0,.5,.5,.5],[.5,.5,.5,.5]]
+};
+let mode = 'border', ig = '4x5', template = 'Side by side', fit = 'fill', slides = 3, swap = -1;
+let shots = [];   // collage photos by box; pano uses the first
+const loaded = () => mode === 'border' ? !!media : shots.some(Boolean);
+
+function cover(c, el, x, y, w, h) {
+  const k = (fit === 'fill' ? Math.max : Math.min)(w / el.naturalWidth, h / el.naturalHeight);
+  const dw = el.naturalWidth * k, dh = el.naturalHeight * k;
+  c.save(); c.beginPath(); c.rect(x, y, w, h); c.clip();
+  c.drawImage(el, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+  c.restore();
+}
+
+function multiSize() {
+  return {W:1080 * (mode === 'pano' ? slides : 1), H:Math.round(1080 / IG[ig][1])};
+}
+
+// Scale up from the 1080 design size so photos keep their own pixels (capped to what phones can handle).
+function exportScale() {
+  const {W, H} = multiSize(), gap = Math.round(1080 * s.size / 200);
+  const boxes = mode === 'pano' ? [[W, H - gap * 2]] : TEMPLATES[template].map(([, , w, h]) => [w * (W - gap) - gap, h * (H - gap) - gap]);
+  let k = 1;
+  boxes.forEach(([w, h], i) => {
+    const el = shots[i]?.el;
+    if (el) k = Math.max(k, 1 / (fit === 'fill' ? Math.max : Math.min)(w / el.naturalWidth, h / el.naturalHeight));
+  });
+  return Math.min(k, 16000 / Math.max(W, H), Math.sqrt(50e6 / (W * H)));
+}
+
+function paintMulti(canvas, preview) {
+  const {W, H} = multiSize(), k = preview ? Math.min(1, 2400 / Math.max(W, H)) : exportScale();
+  canvas.width = Math.round(W * k); canvas.height = Math.round(H * k);
+  const c = canvas.getContext('2d');
+  c.scale(k, k); c.imageSmoothingQuality = 'high';
+  c.fillStyle = s.color; c.fillRect(0, 0, W, H);
+  const gap = Math.round(1080 * s.size / 200);
+  if (mode === 'pano') {
+    if (shots[0]) cover(c, shots[0].el, 0, gap, W, H - gap * 2);
+    if (preview) {   // slide cut lines, not exported
+      c.strokeStyle = '#3567d6'; c.lineWidth = 3 / k; c.setLineDash([12 / k, 8 / k]);
+      for (let i = 1; i < slides; i++) { c.beginPath(); c.moveTo(i * 1080, 0); c.lineTo(i * 1080, H); c.stroke(); }
+    }
+    return;
+  }
+  TEMPLATES[template].forEach(([bx, by, bw, bh], i) => {
+    const x = gap / 2 + bx * (W - gap), y = gap / 2 + by * (H - gap);
+    const w = bw * (W - gap), h = bh * (H - gap);
+    const box = [x + gap / 2, y + gap / 2, w - gap, h - gap];
+    if (shots[i]) cover(c, shots[i].el, ...box);
+    else if (preview) {
+      c.fillStyle = '#9995'; c.fillRect(...box);
+      c.fillStyle = '#555'; c.font = '80px system-ui'; c.textAlign = 'center';
+      c.fillText('+', box[0] + box[2] / 2, box[1] + box[3] / 2 + 25);
+    }
+  });
+}
+
+async function loadShots(files) {
+  const images = [...files].filter(f => /^image\/(jpeg|png|webp)$/.test(f.type));
+  if (!images.length) return status('Collage and pano scroll need JPG, PNG or WebP photos.');
+  const boxes = mode === 'pano' ? 1 : TEMPLATES[template].length;
+  let at = swap >= 0 ? swap : 0;
+  if (swap < 0 && mode === 'collage') { const free = [...Array(boxes).keys()].find(i => !shots[i]); at = free ?? 0; }
+  swap = -1; status('Loading…');
+  for (const file of images.slice(0, boxes - at)) {
+    const el = new Image(); el.src = URL.createObjectURL(file);
+    try { await el.decode(); } catch { status('One photo could not be opened.'); continue; }
+    if (shots[at]) URL.revokeObjectURL(shots[at].el.src);
+    shots[at++] = {el, file};
+  }
+  refresh();
+}
+
+function refresh() {
+  const has = loaded();
+  const showCanvas = has || mode === 'collage';   // empty collage still shows its boxes
+  $('drop').hidden = showCanvas; view.hidden = !showCanvas;
+  $('download').disabled = $('share').disabled = !has;
+  if (media?.video) mode === 'border' ? media.el.play().catch(() => {}) : media.el.pause();
+  $('file').multiple = mode === 'collage';
+  update({});
+}
+
+document.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => { mode = b.dataset.mode; swap = -1; refresh(); });
+document.querySelectorAll('[data-fit]').forEach(b => b.onclick = () => { fit = b.dataset.fit; update({}); });
+$('slides').oninput = e => { slides = +e.target.value; update({}); };
+for (const [k, [name]] of Object.entries(IG)) {
+  const b = document.createElement('button');
+  b.textContent = name; b.dataset.ig = k;
+  b.onclick = () => { ig = k; update({}); };
+  $('ratios').append(b);
+}
+for (const name of Object.keys(TEMPLATES)) {
+  const b = document.createElement('button');
+  b.textContent = name; b.dataset.template = name;
+  b.onclick = () => { template = name; update({}); };
+  $('templates').append(b);
+}
+view.onclick = e => {
+  if (mode !== 'collage') return;
+  const R = view.getBoundingClientRect();
+  const px = (e.clientX - R.left) / R.width, py = (e.clientY - R.top) / R.height;
+  swap = TEMPLATES[template].findIndex(([x, y, w, h]) => px >= x && px <= x + w && py >= y && py <= y + h);
+  $('file').multiple = false;
+  $('file').click();
+};
+
+/* ---------- Loading ---------- */
+async function load(file) {
+  if (!file || busy) return;
+  if (mode !== 'border') return;
+  const video = /^video\/(mp4|quicktime|webm)$/.test(file.type) || /\.(mp4|mov|webm)$/i.test(file.name);
+  if (!video && !/^image\/(jpeg|png|webp)$/.test(file.type)) return status('That format is not supported.');
+  const id = ++loadId;
+  const url = URL.createObjectURL(file);
+  status('Loading…');
+  let el, exif = null;
+  try {
+    if (video) {
+      el = await loadVideo(url);
+      el.muted = el.loop = true;
+      await el.play().catch(() => {});
+    } else {
+      el = new Image(); el.src = url; await el.decode();
+      if (file.type === 'image/jpeg') exif = readExif(new Uint8Array(await file.arrayBuffer()));
+    }
+  } catch {
+    URL.revokeObjectURL(url);
+    return status('This browser cannot open that file. HEVC videos often fail: try H.264 MP4.');
+  }
+  if (id !== loadId) return URL.revokeObjectURL(url);
+  if (media) { if (media.video) media.el.pause(); URL.revokeObjectURL(media.url); }
+  media = {el, video, file, url, exif, w:el.videoWidth || el.naturalWidth, h:el.videoHeight || el.naturalHeight};
+  $('drop').hidden = true; view.hidden = false;
+  $('download').disabled = $('share').disabled = false;
+  update({});
+  if (video) (function loop() { if (media.el !== el) return; if (mode === 'border') draw(); requestAnimationFrame(loop); })();
+}
+
+function loadVideo(url) {
+  return new Promise((ok, fail) => {
+    const v = document.createElement('video');
+    v.playsInline = true; v.preload = 'auto';
+    v.onloadeddata = () => v.videoWidth ? ok(v) : fail();
+    v.onerror = fail;
+    v.src = url; v.load();
+  });
+}
+
+const open = files => mode === 'border' ? load(files[0]) : loadShots(files);
+$('file').onchange = e => { open([...e.target.files]); e.target.value = ''; };
+$('pick').onclick = () => { swap = -1; $('file').multiple = mode === 'collage'; $('file').click(); };
+addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('over'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('over'); });
+addEventListener('drop', e => { e.preventDefault(); document.body.classList.remove('over'); open([...e.dataTransfer.files]); });
+
+/* ---------- EXIF (JPEG only) ---------- */
+function readExif(b) {
+  let i = 2;
+  while (i + 4 < b.length && b[i] === 0xFF) {
+    const marker = b[i+1], len = (b[i+2] << 8) | b[i+3];
+    if (marker === 0xDA) break;
+    if (marker === 0xE1 && String.fromCharCode(...b.slice(i+4, i+8)) === 'Exif') return b.slice(i, i + 2 + len);
+    i += 2 + len;
+  }
+  return null;
+}
+
+// Fix the tags that framing makes wrong: orientation, dimensions, color space, old thumbnail.
+function patchExif(src, W, H) {
+  const seg = src.slice();
+  try {
+    const d = new DataView(seg.buffer), T = 10;      // TIFF header offset
+    const le = d.getUint16(T) === 0x4949;
+    const u16 = o => d.getUint16(o, le), u32 = o => d.getUint32(o, le);
+    const set = (e, val) => u16(e+2) === 4 ? d.setUint32(e+8, val, le) : d.setUint16(e+8, val, le);
+    const walk = off => {
+      const n = u16(T + off);
+      for (let k = 0; k < n; k++) {
+        const e = T + off + 2 + k * 12, tag = u16(e);
+        if (tag === 0x0112) set(e, 1);
+        if (tag === 0xA001) set(e, 1);
+        if (tag === 0xA002) set(e, W);
+        if (tag === 0xA003) set(e, H);
+        if (tag === 0x8769) walk(u32(e+8));
+      }
+      return T + off + 2 + n * 12;
+    };
+    const next = walk(u32(T + 4));
+    d.setUint32(next, 0, le);                          // unlink thumbnail
+    return seg;
+  } catch { return null; }
+}
+
+/* ---------- Android app (Capacitor) ---------- */
+const native = window.Capacitor?.isNativePlatform?.() ? window.Capacitor.Plugins : null;
+
+const base64 = blob => new Promise((ok, fail) => {
+  const f = new FileReader();
+  f.onload = () => ok(f.result.slice(f.result.indexOf(',') + 1));
+  f.onerror = () => fail(f.error);
+  f.readAsDataURL(blob);
+});
+
+// Write in pieces so large videos do not run out of memory.
+async function writeNative(file, directory) {
+  const path = `${Date.now()}-${file.name}`, step = 3 * 256 * 1024;
+  for (let i = 0; i < file.size; i += step) {
+    const data = await base64(file.slice(i, i + step));
+    await native.Filesystem[i ? 'appendFile' : 'writeFile']({path, data, directory});
+  }
+  return {path, uri:(await native.Filesystem.getUri({path, directory})).uri};
+}
+
+async function shareNative(files) {
+  const uris = [];
+  for (const file of files) uris.push((await writeNative(file, 'CACHE')).uri);
+  await native.Share.share({files:uris});
+}
+
+/* ---------- Export ---------- */
+const toBlob = (canvas, type, q) => new Promise((ok, fail) =>
+  canvas.toBlob(b => b ? ok(b) : fail(new Error('Image is too large for this browser. Try a desktop.')), type, q));
+
+async function exportImage() {
+  const c = document.createElement('canvas');
+  paint(c, media.el, 1);
+  const jpeg = media.file.type === 'image/jpeg';
+  let blob = await toBlob(c, jpeg ? 'image/jpeg' : 'image/png', 1);
+  let note = jpeg ? 'Saved as maximum-quality JPEG.' : 'Saved as lossless PNG. Metadata is not copied for this format.';
+  if (jpeg) {
+    const exif = media.exif && patchExif(media.exif, c.width, c.height);
+    if (exif) {
+      const out = new Uint8Array(await blob.arrayBuffer());
+      const skip = out[3] === 0xE0 ? 4 + ((out[4] << 8) | out[5]) : 2;   // drop JFIF header
+      blob = new Blob([out.slice(0, 2), exif, out.slice(skip)], {type:'image/jpeg'});
+      note += ' EXIF kept, including any location.';
+    } else note += ' No EXIF data was copied.';
+  }
+  return {blob, ext:jpeg ? 'jpg' : 'png', note};
+}
+
+async function exportVideo(audioCtx) {
+  if (!window.MediaRecorder || !HTMLCanvasElement.prototype.captureStream) throw new Error('This browser cannot export video.');
+  const v = await loadVideo(media.url);
+  const c = document.createElement('canvas');
+  paint(c, v, 1);
+  const stream = c.captureStream(30);
+  if (audioCtx) {
+    const out = audioCtx.createMediaStreamDestination();
+    audioCtx.createMediaElementSource(v).connect(out);
+    out.stream.getAudioTracks().forEach(t => stream.addTrack(t));
+    await audioCtx.resume();
+  }
+  const type = ['video/mp4;codecs=avc1.640034,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm']
+    .find(t => MediaRecorder.isTypeSupported(t));
+  const rec = new MediaRecorder(stream, {mimeType:type, videoBitsPerSecond:Math.min(60e6, c.width * c.height * 8)});
+  const chunks = [];
+  rec.ondataavailable = e => chunks.push(e.data);
+  const done = new Promise((ok, fail) => { rec.onstop = ok; rec.onerror = () => fail(new Error('Video export failed.')); });
+  await v.play();
+  rec.start(1000);
+  (function frame() {
+    if (v.ended || rec.state === 'inactive') { if (rec.state !== 'inactive') rec.stop(); return; }
+    paint(c, v, 1);
+    status(`Exporting video: ${Math.round(v.currentTime / v.duration * 100) || 0}%. Keep this tab open.`);
+    requestAnimationFrame(frame);
+  })();
+  await done;
+  stream.getTracks().forEach(t => t.stop());
+  const ext = type.includes('mp4') ? 'mp4' : 'webm';
+  return {blob:new Blob(chunks, {type:'video/' + ext}), ext, note:`Video saved as ${ext.toUpperCase()}. It was re-encoded and metadata is not copied.`};
+}
+
+async function exportMulti() {
+  const full = document.createElement('canvas');
+  paintMulti(full, false);
+  const n = mode === 'pano' ? slides : 1, files = [], stamp = Date.now();
+  const width = Math.floor(full.width / n);
+  for (let i = 0; i < n; i++) {
+    const c = document.createElement('canvas');
+    c.width = width; c.height = full.height;
+    c.getContext('2d').drawImage(full, -i * width, 0);
+    const blob = await toBlob(c, 'image/jpeg', 1);
+    files.push(new File([blob], `${mode}-${stamp}-${i + 1}.jpg`, {type:'image/jpeg'}));
+  }
+  return {files, note:n > 1 ? `${n} slides saved. Add them to your post in number order.` : 'Collage saved.'};
+}
+
+async function getFile() {
+  if (ready) return ready;
+  const v = version;
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  const audio = mode === 'border' && media.video && Ctx ? new Ctx() : null;   // must be created during the click
+  busy = true;
+  const controls = document.querySelectorAll('aside button, aside input');
+  controls.forEach(el => el.disabled = true);
+  status('Preparing…');
+  try {
+    let out;
+    if (mode !== 'border') out = await exportMulti();
+    else {
+      const r = media.video ? await exportVideo(audio) : await exportImage();
+      const base = media.file.name.replace(/\.[^.]+$/, '').replace(/[^\p{L}\p{N}_-]+/gu, '-') || 'photo';
+      out = {files:[new File([r.blob], `${base}-framed-${s.ratio}.${r.ext}`, {type:r.blob.type})], note:r.note};
+    }
+    if (v === version) ready = out;
+    return out;
+  } finally {
+    busy = false;
+    controls.forEach(el => el.disabled = false);
+    audio?.close();
+  }
+}
+
+$('download').onclick = async () => {
+  if (busy) return;
+  try {
+    const {files, note} = await getFile();
+    if (native) {
+      status('Saving…');
+      try {
+        for (const file of files) await writeNative(file, 'DOCUMENTS');
+        status(`${note} Look in your Documents folder.`);
+      } catch {
+        await shareNative(files);   // older Android blocks direct saving
+      }
+      return;
+    }
+    for (const file of files) {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(file); a.download = file.name;
+      document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+      await new Promise(ok => setTimeout(ok, 300));
+    }
+    status(note);
+  } catch (e) { status(e.message); }
+};
+
+$('share').onclick = async () => {
+  if (busy) return;
+  try {
+    const {files} = await getFile();
+    if (native) return await shareNative(files);
+    if (!navigator.canShare({files})) return status('These files cannot be shared here. Use Download.');
+    await navigator.share({files});
+    status('Shared.');
+  } catch (e) {
+    if (e.name === 'NotAllowedError' && ready) status('File is ready. Tap Share again.');
+    else if (e.name !== 'AbortError') status(e.message);
+  }
+};
+
+try {
+  $('share').hidden = !native && !(navigator.share && navigator.canShare({files:[new File([''], 'a.jpg', {type:'image/jpeg'})]}));
+} catch {}
+sync();
+refresh();
+</script>
+</body>
+</html>
